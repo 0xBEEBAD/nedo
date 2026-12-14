@@ -359,8 +359,8 @@ def main():
     parser.add_argument("--collision-backend", choices=("grid", "counting"), help="Override solver.collision_backend")
     parser.add_argument("--deformable-body", action=argparse.BooleanOptionalAction, default=None,
                         help="Enable or disable DeformableBody co-simulation (defaults to scene YAML)")
-    parser.add_argument("--body-target-stiffness", type=float, default=200.0)
-    parser.add_argument("--body-membrane-stiffness", type=float, default=200.0)
+    parser.add_argument("--body-target-stiffness", type=float, default=100.0)
+    parser.add_argument("--body-membrane-stiffness", type=float, default=800.0)
     parser.add_argument("--body-regularization", choices=("membrane", "laplacian", "none"), default="membrane")
     parser.add_argument("--body-query-radius-scale", type=float, default=1.2)
     args = parser.parse_args()

@@ -211,8 +211,8 @@ def _predictor_advance(refresh: wp.array[int], remaining: wp.array[int], status:
 class DeformableBodyConfig:
     """Configuration for co-simulating an animated surface body with shared NeDO + joint DAT."""
 
-    target_stiffness: float = 200.0
-    membrane_stiffness: float = 200.0
+    target_stiffness: float = 100.0
+    membrane_stiffness: float = 800.0
     regularization: str = "membrane"  # "membrane" (3 terms), "laplacian" (3 terms), or "none" (2 terms)
     refresh_interval: int | None = None
     init_substeps: int = 8
