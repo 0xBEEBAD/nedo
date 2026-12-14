@@ -19,6 +19,7 @@ from nedo.nn.network import LearnedOptimizer
 from nedo.scene import Scene
 from nedo.solver.joint_body import JointBody
 from nedo.solver.solver import Solver
+from nedo.solver.deformable_body import DeformableBody, DeformableBodyConfig
 from nedo.state import Control, State
 
 
@@ -102,8 +103,16 @@ def compute_metrics(state, model, solver, joint_body, body, terms, dt, elapsed):
         "energy": terms,
     }
     if solver.body_query is not None:
-        contact = solver.body_query.query(state.positions, body)
-        gap = ((state.positions[:, None] - contact.collision_points) * contact.collision_normals).sum(-1)
+        bq = solver.body_query
+        planes = getattr(bq, "_metric_planes", None)
+        if planes is None or len(planes.collision_points) != len(state.positions):
+            planes = bq.allocate_planes(len(state.positions), state.positions.device)
+            bq._metric_planes = planes
+        bq.query_into(
+            state.positions, body, body, planes,
+            max_dist=1.0e8, cull_radius=1.0e-3 if bq.all_closed else 0.0, prev_faces=None, refit=True,
+        )
+        gap = ((state.positions[:, None] - planes.collision_points) * planes.collision_normals).sum(-1)
         row["body_max_depth_mm"] = float((-gap).clamp_min(0).max() * 1000)
     if joint_body is not None:
         row.update(joint_body.metrics)
@@ -164,11 +173,15 @@ class RolloutRecorder:
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
 
-def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
+def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
+                collision_backend=None, deformable_body: DeformableBodyConfig | bool | None = None):
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
     device = resolve_device()
     plan, config, scene = load_plan_and_scene(path, device)
+
+    if collision_backend is not None:
+        config = replace(config, solver=replace(config.solver, collision_backend=collision_backend))
 
     weights = inference_weights(load_checkpoint(checkpoint_path))
     network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
@@ -222,7 +235,31 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
     has_attachments = isinstance(solver.energy, StitchEnergy) and solver.energy.attachment_ids.numel() > 0
     previous_body = scene.body_at(0)
     joint_body = None
-    if "body_motion" in plan:
+    plan_db = plan.get("deformable_body")
+    use_db = (
+        deformable_body is not False
+        and (deformable_body is not None or (plan_db is not None and plan_db is not False))
+    )
+    if use_db:
+        db_cfg = (
+            deformable_body
+            if isinstance(deformable_body, DeformableBodyConfig)
+            else DeformableBodyConfig(**(plan_db if isinstance(plan_db, dict) else {}))
+        )
+        attachments = (
+            (scene.attachment_body_ids, scene.attachment_barycentric, scene.attachment_offsets)
+            if has_attachments
+            else None
+        )
+        joint_body = DeformableBody(
+            solver,
+            previous_body,
+            collision_faces,
+            db_cfg,
+            scene.targets if has_attachments else None,
+            attachments=attachments,
+        )
+    elif "body_motion" in plan:
         joint_body = JointBody(
             solver,
             previous_body,
@@ -248,7 +285,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
     recorder.record(state.frame, state.positions, previous_body)
 
     failure = None
-    can_batch = joint_body is None and solver.config.cuda_graph
+    can_batch = (joint_body is None or isinstance(joint_body, DeformableBody)) and solver.config.cuda_graph
     strides = (save_stride, check_stride) if can_batch else (1,)
     try:
         while state.frame < steps:
@@ -267,6 +304,9 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
             with torch.no_grad():
                 if joint_body is None:
                     terms = solver.step_many(state, controls, compute_last_energy=measure_step)
+                elif isinstance(joint_body, DeformableBody):
+                    terms = joint_body.step_many(state, controls, compute_last_energy=measure_step)
+                    body = joint_body.positions
                 else:
                     terms = joint_body.step(state, controls[0], compute_energy=measure_step)
                     body = joint_body.positions
@@ -292,6 +332,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
         result = {
             "case": path.stem,
             "weights": str(checkpoint_path),
+            "collision_backend": config.solver.collision_backend,
             "steps": state.frame,
             "total_steps": steps,
             "status": "failed" if failure else "complete",
@@ -315,8 +356,29 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--weights", type=Path, required=True, help="Model weights checkpoint")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--collision-backend", choices=("grid", "counting"), help="Override solver.collision_backend")
+    parser.add_argument("--deformable-body", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable or disable DeformableBody co-simulation (defaults to scene YAML)")
+    parser.add_argument("--body-target-stiffness", type=float, default=200.0)
+    parser.add_argument("--body-membrane-stiffness", type=float, default=200.0)
+    parser.add_argument("--body-regularization", choices=("membrane", "laplacian", "none"), default="membrane")
+    parser.add_argument("--body-query-radius-scale", type=float, default=1.2)
     args = parser.parse_args()
-    run_rollout(args.config, args.weights, args.output)
+    if args.deformable_body is True:
+        db_cfg = DeformableBodyConfig(
+            target_stiffness=args.body_target_stiffness,
+            membrane_stiffness=args.body_membrane_stiffness,
+            regularization=args.body_regularization,
+            query_radius_scale=args.body_query_radius_scale,
+        )
+    elif args.deformable_body is False:
+        db_cfg = False
+    else:
+        db_cfg = None
+    run_rollout(
+        args.config, args.weights, args.output,
+        collision_backend=args.collision_backend, deformable_body=db_cfg,
+    )
 
 
 if __name__ == "__main__":
